@@ -205,7 +205,7 @@ def export(dest, site):
                 put(name, load(name).rstrip() + b"\n" + ("\n".join(rules) + "\n").encode("utf8"))
             else:
                 put(name)
-        for name in ("README.md", "README.en.md", "LICENSE", "tests/smoke.cjs"):
+        for name in ("README.md", "README.en.md", "LICENSE", "tests/smoke.cjs", "tests/test_update.py"):
             if (ROOT / name).exists():
                 put(name)
         for f in sorted((ROOT / "data").glob("curated*.json")):

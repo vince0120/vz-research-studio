@@ -30,21 +30,45 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      # Keep regular pushes fast. A maintainer can request the full path on a push with [refresh].
+      REFRESH_PUBLIC: >-
+        ${{ github.event_name == 'schedule' ||
+            (github.event_name == 'workflow_dispatch' && inputs.refresh == true) ||
+            (github.event_name == 'push' && contains(github.event.head_commit.message, '[refresh]')) }}
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: actions/setup-python@v6
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh == true)
+        if: env.REFRESH_PUBLIC == 'true'
         with:
           python-version: '3.12'
+      - name: Restore last verified public gallery metadata
+        if: env.REFRESH_PUBLIC == 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: work/refdata
+          key: vz-public-gallery-v1-lookup
+          restore-keys: vz-public-gallery-v1-
       - name: Refresh public metadata and validate the result
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh == true)
+        id: refresh
+        if: env.REFRESH_PUBLIC == 'true'
+        env:
+          ORIGINAL_GALLERY: ${{ hashFiles('work/refdata') }}
         run: |
+          echo "original=$ORIGINAL_GALLERY" >> "$GITHUB_OUTPUT"
           python -m pip install --disable-pip-version-check --no-cache-dir -r requirements.txt
+          python -m unittest discover -s tests -p test_update.py
           python -u tools/update.py --public
       - name: Export verified static files
         run: python3 tools/release.py --site --out "$RUNNER_TEMP/atlas-site"
+      - name: Cache changed gallery metadata only after verification
+        if: env.REFRESH_PUBLIC == 'true' && hashFiles('work/refdata') != '' && hashFiles('work/refdata') != steps.refresh.outputs.original
+        uses: actions/cache/save@v5
+        with:
+          path: work/refdata
+          key: vz-public-gallery-v1-${{ hashFiles('work/refdata') }}
       - uses: actions/upload-pages-artifact@v4
         with:
           path: ${{ runner.temp }}/atlas-site

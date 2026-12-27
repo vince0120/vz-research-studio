@@ -96,7 +96,12 @@ def verify_source(tmp, name):
                 raise ValueError("Incomplete Parquet")
     elif name == "refdata":
         rows = json.JSONDecoder().raw_decode(tmp.read_text("utf8").split("=", 1)[1].lstrip())[0]
-        if len(rows) < 1000 or not all(isinstance(row.get("image"), str) for row in rows):
+        strings = ("id", "image", "title", "venue", "paper", "pdf_source")
+        if not isinstance(rows, list) or len(rows) <= 1000 or not all(
+            isinstance(row, dict) and isinstance(row.get("year"), int)
+            and isinstance(row.get("authors"), list)
+            and all(isinstance(row.get(k), str) for k in strings) for row in rows
+        ):
             raise ValueError("Gallery format changed")
     else:
         rows = read(tmp)["results"]
@@ -104,7 +109,7 @@ def verify_source(tmp, name):
             raise ValueError("Incomplete event feed")
 
 
-def refresh(item):
+def fetch_source(item):
     import requests
     name, url = item
     cache = WORK / name
@@ -127,23 +132,71 @@ def refresh(item):
                           "If-Modified-Since": r.headers.get("Last-Modified")}
             write(state, {k: v for k, v in validators.items() if v})
             return "received"
-    except Exception as e:
-        print("沿用缓存" if cache.exists() else "源不可用", name, str(e)[:120], flush=True)
-        return "failed"
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def retry_delay(exc, attempt):
+    """Retry short transport outages, never permanent HTTP or validation errors."""
+    import requests
+    if isinstance(exc, requests.HTTPError):
+        response = exc.response
+        if response is None or response.status_code not in (408, 429, 500, 502, 503, 504):
+            return None
+        wait = response.headers.get("Retry-After")
+        if wait is not None:
+            if not re.fullmatch(r"[0-9]{1,2}", wait) or int(wait) > 30:
+                return None
+            return max(2 ** attempt, int(wait))
+    elif not isinstance(exc, (requests.ConnectionError, requests.Timeout,
+                              requests.exceptions.ChunkedEncodingError)):
+        return None
+    return 2 ** attempt
+
+
+def refresh(item):
+    name, _ = item
+    cache = WORK / name
+    for attempt in range(1, 4):
+        try:
+            return fetch_source(item)
+        except Exception as exc:
+            delay = retry_delay(exc, attempt) if attempt < 3 else None
+            if delay is None:
+                print("沿用缓存" if cache.is_file() else "源不可用", name,
+                      type(exc).__name__, str(exc)[:120], flush=True)
+                return "failed"
+            print("稍后重试", name, type(exc).__name__, delay, "秒", flush=True)
+            time.sleep(delay)
+
+
+def require_gallery():
+    """A cache hit is not evidence of a valid gallery. Fail before rebuilding."""
+    path = WORK / "refdata"
+    if not path.is_file():
+        raise RuntimeError("缺少缓存 refdata，图库请求失败且没有可复用的已验证版本")
+    try:
+        verify_source(path, "refdata")
+    except (ValueError, IndexError, TypeError, OSError) as exc:
+        raise RuntimeError("refdata 缓存校验失败，停止发布") from exc
 
 
 def sync(public):
     import iclr27
     import multimedia
     (WORK / "http").mkdir(exist_ok=True)
+    sources = list(feeds(public))
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        results = list(pool.map(refresh, feeds(public)))
+        results = list(pool.map(refresh, sources))
     if all(r == "failed" for r in results):
         raise RuntimeError("全部数据源请求失败，未发布新版本")
     print("数据源已接收", results.count("received"), "未变更", results.count("unchanged"),
           "未刷新", results.count("failed"), flush=True)
+    require_gallery()
+    if any(name == "refdata" and status == "failed"
+           for (name, _), status in zip(sources, results)):
+        prefix = "::warning::" if os.getenv("GITHUB_ACTIONS") == "true" else ""
+        print(prefix + "图库刷新失败，本轮使用已重新校验的 refdata 缓存", flush=True)
     try:
         iclr27.main()
     except Exception as e:
@@ -275,7 +328,9 @@ def run(args, target):
                 raise RuntimeError("存在上次未清理的备份 " + str(backup))
         if not args.offline:
             sync(args.public)
-        for name in ("iclr27.json", "iclr27_manifest.json", "refdata"):
+        else:
+            require_gallery()
+        for name in ("iclr27.json", "iclr27_manifest.json"):
             if not (WORK / name).is_file():
                 raise RuntimeError("缺少缓存 " + name)
         if args.public:
